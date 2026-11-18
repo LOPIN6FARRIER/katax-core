@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue, isIssueArray } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 
@@ -80,6 +80,26 @@ export class UnionSchema<T extends BaseSchema<any>[]> extends BaseSchema<UnionTo
     cloned._asyncValidators = [...this._asyncValidators]
     cloned._jsonSchema = { ...this._jsonSchema }
     return cloned
+  }
+
+  /**
+   * Picks the first branch that parses synchronously (same rule as _parse)
+   * and runs that branch's async checks on the raw input. Stateless: the
+   * old `_lastMatchedSchema` field was shared between concurrent parses.
+   */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<UnionToTuple<T[number]>>> {
+    for (const schema of this.schemas) {
+      if (isIssueArray(schema._parse(input, path))) continue
+      const branch = await schema._parseAsyncInternal(input, path)
+      if (!branch.ok) return branch
+      const value = branch.value as UnionToTuple<T[number]>
+      const issues = await this._runAsyncValidators(value, path)
+      return issues.length > 0 ? { ok: false, issues } : { ok: true, value }
+    }
+    return { ok: false, issues: this._parse(input, path) as Issue[] }
   }
 
   protected async _parseAsyncNested(value: UnionToTuple<T[number]>, path: Issue["path"]): Promise<Issue[]> {

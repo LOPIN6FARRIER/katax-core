@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 
@@ -100,6 +100,13 @@ export class LazySchema<T> extends BaseSchema<T> {
     cloned._asyncValidators = [...this._asyncValidators]
     cloned._jsonSchema = { ...this._jsonSchema }
     return cloned
+  }
+
+  override async _parseAsyncInternal(input: unknown, path: Issue["path"]): Promise<AsyncParseOutcome<T>> {
+    const inner = await this.getSchema()._parseAsyncInternal(input, path)
+    if (!inner.ok) return inner
+    const issues = await this._runAsyncValidators(inner.value, path)
+    return issues.length > 0 ? { ok: false, issues } : inner
   }
 
   protected async _parseAsyncNested(value: T, path: Issue["path"]): Promise<Issue[]> {

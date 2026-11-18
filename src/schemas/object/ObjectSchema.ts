@@ -1,4 +1,4 @@
-import { BaseSchema, OptionalSchema } from "../../core/BaseSchema";
+import { BaseSchema, OptionalSchema, type AsyncParseOutcome } from "../../core/BaseSchema";
 import type { AsyncValidator } from "../../core/AsyncResult";
 import { Issue, describeReceived, isIssueArray } from "../../core/result";
 import type { JsonSchema } from "../../core/schema.types";
@@ -89,6 +89,53 @@ export class ObjectSchema<T extends ObjectShape> extends BaseSchema<
     }
 
     return result as InferObjectShape<T>;
+  }
+
+  /** Raw input value for a shape key, honoring case-insensitive mode. */
+  protected _fieldInput(inputRecord: Record<string, unknown>, key: string): unknown {
+    if (this.caseSensitive) return inputRecord[key];
+    const lowerKey = key.toLowerCase();
+    for (const candidate in inputRecord) {
+      if (candidate.toLowerCase() === lowerKey) return inputRecord[candidate];
+    }
+    return undefined;
+  }
+
+  /**
+   * Single pass: the sync parse builds the output, then every field with
+   * async validation is checked against its RAW input (not the parsed
+   * output — that broke fields using .transform()), then the object's own
+   * async validators run on the output.
+   */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<InferObjectShape<T>>> {
+    const syncResult = this._parse(input, path);
+    if (isIssueArray(syncResult)) {
+      return { ok: false, issues: syncResult as Issue[] };
+    }
+    const value = syncResult as InferObjectShape<T>;
+    const inputRecord = input as Record<string, unknown>;
+
+    const issues: Issue[] = [...(await this._runAsyncValidators(value, path))];
+
+    for (const key of Object.keys(this.shape)) {
+      const fieldSchema = this.shape[key];
+      if (!fieldSchema.hasAsyncValidation()) continue;
+
+      const field = await fieldSchema._parseAsyncInternal(
+        this._fieldInput(inputRecord, key),
+        [],
+      );
+      if (!field.ok) {
+        for (const issue of field.issues) {
+          issues.push({ path: [...path, key, ...issue.path], message: issue.message });
+        }
+      }
+    }
+
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
   }
 
   protected _clone(): ObjectSchema<T> {

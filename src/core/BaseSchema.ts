@@ -20,6 +20,15 @@ import { withNull } from "./jsonSchemaUtils";
  *
  * @template T The TypeScript type this schema validates to
  */
+/**
+ * Result of `_parseAsyncInternal`. A tagged union instead of `Issue[] | T`
+ * so valid data shaped like an issue array is never misread as failure.
+ * @internal
+ */
+export type AsyncParseOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; issues: Issue[] };
+
 export abstract class BaseSchema<T> implements Schema<T> {
   public _asyncValidators: AsyncValidator<T>[] = [];
   protected _jsonSchema?: JsonSchema = {};
@@ -142,33 +151,52 @@ export abstract class BaseSchema<T> implements Schema<T> {
    * @returns Promise resolving to a safe parse result
    */
   async safeParseAsync(input: unknown): Promise<AsyncSafeParseResult<T>> {
-    const path: Issue["path"] = [];
+    const outcome = await this._parseAsyncInternal(input, []);
+    if (!outcome.ok) {
+      return { success: false, issues: outcome.issues };
+    }
+    return { success: true, data: outcome.value };
+  }
 
-    // Run synchronous validation first
+  /**
+   * Single-pass async parse: validates `input` and runs every async validator
+   * against the value it was declared on.
+   *
+   * Composed schemas (objects, arrays, wrappers, transforms) override this to
+   * hand each child its own INPUT, so a child's async checks never re-parse an
+   * already transformed output. Issue paths are relative to this schema;
+   * callers prefix them, exactly like the sync `_parse` contract.
+   *
+   * @internal
+   */
+  async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<T>> {
     const syncResult = this._parse(input, path);
     if (isIssueArray(syncResult)) {
-      return { success: false, issues: syncResult as Issue[] };
+      return { ok: false, issues: syncResult as Issue[] };
     }
 
-    // At this point, syncResult is T (not Issue[])
-    const validData = syncResult as T;
+    const value = syncResult as T;
+    const issues = [
+      ...(await this._runAsyncValidators(value, path)),
+      // Leaf/legacy composed schemas (union, lazy, promise, collection…)
+      // still validate their nested async checks this way.
+      ...(await this._parseAsyncNested(value, path)),
+    ];
 
-    // Run async validators if sync validation passed
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
+  }
+
+  /** Runs this schema's own `asyncRefine` validators. @internal */
+  protected async _runAsyncValidators(value: T, path: Issue["path"]): Promise<Issue[]> {
     let allIssues: Issue[] = [];
     for (const validator of this._asyncValidators) {
-      const issues = await validator(validData, path);
+      const issues = await validator(value, path);
       allIssues = allIssues.concat(issues);
     }
-
-    // For composed schemas, also check for nested async validations
-    const nestedAsyncIssues = await this._parseAsyncNested(validData, path);
-    allIssues = allIssues.concat(nestedAsyncIssues);
-
-    if (allIssues.length > 0) {
-      return { success: false, issues: allIssues };
-    }
-
-    return { success: true, data: validData };
+    return allIssues;
   }
 
   /**
@@ -329,6 +357,37 @@ abstract class WrapperSchema<T, U = T> extends BaseSchema<U> {
   protected _hasAsyncValidationNested(): boolean {
     return this.inner.hasAsyncValidation();
   }
+
+  /**
+   * Wrappers pass values through unchanged (null/undefined short-circuit,
+   * default fills undefined), so the inner schema's async checks run on the
+   * same input the sync parse gave it.
+   */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<U>> {
+    const syncResult = this._parse(input, path);
+    if (isIssueArray(syncResult)) {
+      return { ok: false, issues: syncResult as Issue[] };
+    }
+    const value = syncResult as U;
+
+    if (value !== null && value !== undefined && this.inner.hasAsyncValidation()) {
+      // undefined input only reaches the inner schema via a default value.
+      const innerInput = input === undefined ? value : input;
+      const inner = await this.inner._parseAsyncInternal(innerInput, path);
+      if (!inner.ok) return this._onInnerAsyncFailure(inner.issues);
+    }
+
+    const issues = await this._runAsyncValidators(value, path);
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
+  }
+
+  /** CatchSchema turns inner failures into its fallback value. */
+  protected _onInnerAsyncFailure(issues: Issue[]): AsyncParseOutcome<U> {
+    return { ok: false, issues };
+  }
 }
 
 export class OptionalSchema<T> extends WrapperSchema<T, T | undefined> {
@@ -445,15 +504,35 @@ export class TransformSchema<T, U> extends BaseSchema<U> {
     return cloned;
   }
 
-  protected async _parseAsyncNested(
-    value: U,
-    path: Issue["path"],
-  ): Promise<Issue[]> {
-    return [];
-  }
-
   protected _hasAsyncValidationNested(): boolean {
     return this.inner.hasAsyncValidation();
+  }
+
+  /**
+   * The inner schema's async validators (e.g. `.asyncRefine(authz)` before
+   * `.transform(...)`) run on the inner, pre-transform value; then the
+   * transform; then this schema's own async validators on the output.
+   * Previously the inner async checks were silently skipped.
+   */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<U>> {
+    const inner = await this.inner._parseAsyncInternal(input, path);
+    if (!inner.ok) return inner;
+
+    let value: U;
+    try {
+      value = this.transformer(inner.value);
+    } catch (error) {
+      if (error instanceof KataxRefinementFailure) {
+        return { ok: false, issues: [{ path, message: error.message }] };
+      }
+      throw error;
+    }
+
+    const issues = await this._runAsyncValidators(value, path);
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
   }
 
   // Input-wise, a transform/brand accepts exactly what its inner schema accepts.
@@ -485,6 +564,10 @@ export class CatchSchema<T> extends WrapperSchema<T, T> {
     }
 
     return result;
+  }
+
+  protected override _onInnerAsyncFailure(): AsyncParseOutcome<T> {
+    return { ok: true, value: deepClone(this._catchValue) };
   }
 
   protected _clone(): CatchSchema<T> {
@@ -529,20 +612,23 @@ export class BrandedSchema<T, B extends string> extends BaseSchema<
     return cloned;
   }
 
-  protected async _parseAsyncNested(
-    value: T & { __brand: B },
+  override async _parseAsyncInternal(
+    input: unknown,
     path: Issue["path"],
-  ): Promise<Issue[]> {
-    if (
-      this.inner._asyncValidators.length > 0 ||
-      typeof (this.inner as any)._parseAsyncNested === "function"
-    ) {
-      const result = await this.inner.safeParseAsync(value);
-      if (!result.success) {
-        return result.issues || [];
-      }
+  ): Promise<AsyncParseOutcome<T & { __brand: B }>> {
+    const syncResult = this._parse(input, path);
+    if (isIssueArray(syncResult)) {
+      return { ok: false, issues: syncResult as Issue[] };
     }
-    return [];
+    const value = syncResult as T & { __brand: B };
+
+    if (this.inner.hasAsyncValidation()) {
+      const inner = await this.inner._parseAsyncInternal(input, path);
+      if (!inner.ok) return inner;
+    }
+
+    const issues = await this._runAsyncValidators(value, path);
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
   }
 
   protected _hasAsyncValidationNested(): boolean {
