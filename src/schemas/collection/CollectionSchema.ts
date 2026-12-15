@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue, describeReceived, isIssueArray } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 import { withLowerBound, withUpperBound } from "../../core/jsonSchemaUtils"
@@ -90,6 +90,23 @@ export class SetSchema<T> extends BaseSchema<Set<T>> {
 
   nonempty(message?: string): this {
     return this.minSize(1, message ?? "Set must not be empty")
+  }
+
+  /** Items with async checks are validated from their raw input. */
+  override async _parseAsyncInternal(input: unknown, path: Issue["path"]): Promise<AsyncParseOutcome<Set<T>>> {
+    const sync = this._parse(input, path)
+    if (isIssueArray(sync)) return { ok: false, issues: sync as Issue[] }
+    const value = sync as Set<T>
+    const issues: Issue[] = [...(await this._runAsyncValidators(value, path))]
+    if (this.valueSchema?.hasAsyncValidation()) {
+      let i = 0
+      for (const item of input as Set<unknown>) {
+        const r = await this.valueSchema._parseAsyncInternal(item, [])
+        if (!r.ok) for (const issue of r.issues) issues.push({ path: [...path, i, ...issue.path], message: issue.message })
+        i++
+      }
+    }
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value }
   }
 
   protected async _parseAsyncNested(value: Set<T>, path: Issue["path"]): Promise<Issue[]> {
@@ -217,6 +234,31 @@ export class MapSchema<K, V> extends BaseSchema<Map<K, V>> {
 
   nonempty(message?: string): this {
     return this.minSize(1, message ?? "Map must not be empty")
+  }
+
+  /** Keys/values with async checks are validated from their raw input. */
+  override async _parseAsyncInternal(input: unknown, path: Issue["path"]): Promise<AsyncParseOutcome<Map<K, V>>> {
+    const sync = this._parse(input, path)
+    if (isIssueArray(sync)) return { ok: false, issues: sync as Issue[] }
+    const value = sync as Map<K, V>
+    const issues: Issue[] = [...(await this._runAsyncValidators(value, path))]
+    const checkKeys = this.keySchema?.hasAsyncValidation() ?? false
+    const checkValues = this.valueSchema?.hasAsyncValidation() ?? false
+    if (checkKeys || checkValues) {
+      let i = 0
+      for (const [key, val] of input as Map<unknown, unknown>) {
+        if (checkKeys && this.keySchema) {
+          const r = await this.keySchema._parseAsyncInternal(key, [])
+          if (!r.ok) for (const issue of r.issues) issues.push({ path: [...path, i, "key", ...issue.path], message: issue.message })
+        }
+        if (checkValues && this.valueSchema) {
+          const r = await this.valueSchema._parseAsyncInternal(val, [])
+          if (!r.ok) for (const issue of r.issues) issues.push({ path: [...path, i, "value", ...issue.path], message: issue.message })
+        }
+        i++
+      }
+    }
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value }
   }
 
   protected async _parseAsyncNested(value: Map<K, V>, path: Issue["path"]): Promise<Issue[]> {

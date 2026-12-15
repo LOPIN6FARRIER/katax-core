@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue, describeReceived, isIssueArray } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 
@@ -76,6 +76,24 @@ export class DiscriminatedUnionSchema<K extends string, R extends Record<string,
     cloned._asyncValidators = [...this._asyncValidators]
     cloned._jsonSchema = { ...this._jsonSchema }
     return cloned
+  }
+
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<DiscriminatedUnionOutput<R>>> {
+    const sync = this._parse(input, path)
+    if (isIssueArray(sync)) return { ok: false, issues: sync as Issue[] }
+    let value = sync as DiscriminatedUnionOutput<R>
+    const discriminatorValue = (input as Record<string, unknown>)[this.key] as string
+    const schema = this.schemasMap[discriminatorValue]
+    if (schema && schema.hasAsyncValidation()) {
+      const branch = await schema._parseAsyncInternal(input, path)
+      if (!branch.ok) return branch
+      value = branch.value as DiscriminatedUnionOutput<R>
+    }
+    const issues = await this._runAsyncValidators(value, path)
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value }
   }
 
   protected async _parseAsyncNested(value: DiscriminatedUnionOutput<R>, path: Issue["path"]): Promise<Issue[]> {

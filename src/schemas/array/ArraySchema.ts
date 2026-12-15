@@ -1,5 +1,5 @@
-import { BaseSchema } from "../../core/BaseSchema";
-import { Issue, describeReceived } from "../../core/result";
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema";
+import { Issue, describeReceived, isIssueArray } from "../../core/result";
 import type { JsonSchema } from "../../core/schema.types";
 import { withLowerBound, withUpperBound } from "../../core/jsonSchemaUtils";
 
@@ -40,17 +40,14 @@ export class ArraySchema<T> extends BaseSchema<T[]> {
     if (this.elementSchema) {
       const validatedArray: T[] = [];
       for (let i = 0; i < input.length; i++) {
-        const result = this.elementSchema.safeParse(input[i]);
-        if (!result.success) {
-          // Add path information for each element
-          for (const issue of result.issues) {
-            issues.push({
-              path: [...path, i, ...issue.path],
-              message: issue.message,
-            });
-          }
+        // _parse, not safeParse: safeParse throws for elements with async
+        // validation, which made k.array(<async schema>) unusable even
+        // through safeParseAsync. Async checks run in _parseAsyncInternal.
+        const result = this.elementSchema._parse(input[i], [...path, i]);
+        if (isIssueArray(result)) {
+          issues.push(...result);
         } else {
-          validatedArray.push(result.data);
+          validatedArray.push(result as T);
         }
       }
 
@@ -85,6 +82,36 @@ export class ArraySchema<T> extends BaseSchema<T[]> {
     }
 
     return input as T[];
+  }
+
+  /**
+   * Single pass: elements with async validation are checked against their
+   * raw input (not the parsed output), then the array's own validators run.
+   */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<T[]>> {
+    const syncResult = this._parse(input, path);
+    if (isIssueArray(syncResult)) {
+      return { ok: false, issues: syncResult as Issue[] };
+    }
+    const value = syncResult as T[];
+    const issues: Issue[] = [...(await this._runAsyncValidators(value, path))];
+
+    if (this.elementSchema?.hasAsyncValidation()) {
+      const items = input as unknown[];
+      for (let i = 0; i < items.length; i++) {
+        const element = await this.elementSchema._parseAsyncInternal(items[i], []);
+        if (!element.ok) {
+          for (const issue of element.issues) {
+            issues.push({ path: [...path, i, ...issue.path], message: issue.message });
+          }
+        }
+      }
+    }
+
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
   }
 
   protected _clone(): ArraySchema<T> {

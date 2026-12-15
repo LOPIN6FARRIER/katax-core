@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue, isIssueArray } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 
@@ -77,6 +77,24 @@ export class IntersectionSchema<T extends BaseSchema<any>[]> extends BaseSchema<
     cloned._asyncValidators = [...this._asyncValidators]
     cloned._jsonSchema = { ...this._jsonSchema }
     return cloned
+  }
+
+  /** Every member's async checks run on the raw input (stateless). */
+  override async _parseAsyncInternal(
+    input: unknown,
+    path: Issue["path"],
+  ): Promise<AsyncParseOutcome<IntersectionResult<T>>> {
+    const sync = this._parse(input, path)
+    if (isIssueArray(sync)) return { ok: false, issues: sync as Issue[] }
+    const value = sync as IntersectionResult<T>
+    const issues: Issue[] = []
+    for (const schema of this.schemas) {
+      if (!schema.hasAsyncValidation()) continue
+      const member = await schema._parseAsyncInternal(input, path)
+      if (!member.ok) issues.push(...member.issues)
+    }
+    issues.push(...(await this._runAsyncValidators(value, path)))
+    return issues.length > 0 ? { ok: false, issues } : { ok: true, value }
   }
 
   protected async _parseAsyncNested(value: IntersectionResult<T>, path: Issue["path"]): Promise<Issue[]> {

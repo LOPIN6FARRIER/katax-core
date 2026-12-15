@@ -1,4 +1,4 @@
-import { BaseSchema } from "../../core/BaseSchema"
+import { BaseSchema, type AsyncParseOutcome } from "../../core/BaseSchema"
 import { Issue } from "../../core/result"
 import type { JsonSchema } from "../../core/schema.types"
 
@@ -39,6 +39,23 @@ export class PreprocessSchema<T> extends BaseSchema<T> {
     cloned._asyncValidators = [...this._asyncValidators]
     cloned._jsonSchema = { ...this._jsonSchema }
     return cloned
+  }
+
+  /** Inner async checks run on the preprocessed input, not the inner output. */
+  override async _parseAsyncInternal(input: unknown, path: Issue["path"]): Promise<AsyncParseOutcome<T>> {
+    let processed: unknown
+    try {
+      processed = this._preprocessor(input)
+    } catch (error) {
+      return {
+        ok: false,
+        issues: [{ path, message: `Preprocess error: ${error instanceof Error ? error.message : 'Unknown error'}` }],
+      }
+    }
+    const inner = await this._schema._parseAsyncInternal(processed, path)
+    if (!inner.ok) return inner
+    const issues = await this._runAsyncValidators(inner.value, path)
+    return issues.length > 0 ? { ok: false, issues } : inner
   }
 
   protected async _parseAsyncNested(value: T, path: Issue["path"]): Promise<Issue[]> {
