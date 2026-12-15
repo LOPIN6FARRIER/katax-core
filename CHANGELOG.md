@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 > Historical entries before 1.6.5 were not tracked in a changelog file; this file starts tracking from the current release forward. See README.md for the full current API surface.
 
+## [1.6.8] - 2026-12-14
+
+### Fixed
+- **`.partial()` kept `required` in `toJsonSchema()`.** Validation already treated every field as optional, but the JSON Schema still listed the original required fields, so OpenAPI documents, MCP tool schemas and generated client types marked update bodies as fully required. `partial()` now emits no `required` and keeps the original `description`.
+
 ## [1.6.7] - 2026-11-17
 
 ### Security

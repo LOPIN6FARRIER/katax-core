@@ -218,7 +218,9 @@ export class ObjectSchema<T extends ObjectShape> extends BaseSchema<
     result._asyncValidators = [
       ...this._asyncValidators,
     ] as AsyncValidator<any>[];
-    result._jsonSchema = { ...this._jsonSchema };
+    // Keep description/examples from the original, but not its `required`:
+    // every field is optional now (the constructor already computed that).
+    result._jsonSchema = { ...this._jsonSchema, required: result._jsonSchema?.required };
     return result;
   }
 

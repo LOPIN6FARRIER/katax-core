@@ -182,6 +182,15 @@ describe("object", () => {
     expect(k.object({ a: k.string() }).passthrough().toJsonSchema().additionalProperties).toBeUndefined();
     expect(k.object({ a: k.string() }).toJsonSchema().additionalProperties).toBeUndefined();
   });
+
+  it("partial() drops required in the schema too", () => {
+    const s = k.object({ a: k.string(), b: k.number() }).describe("d").partial();
+    expect(s.safeParse({}).success).toBe(true);
+    const json = s.toJsonSchema();
+    expect(json.required).toBeUndefined();
+    expect(json.description).toBe("d");
+    expect(json.properties).toEqual({ a: { type: "string" }, b: { type: "number" } });
+  });
 });
 
 describe("union / intersection", () => {

@@ -1,6 +1,6 @@
 {
   "name": "katax-core",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "description": "Lightweight and extensible schema validation library for TypeScript/JavaScript",
   "keywords": [
     "validation",
